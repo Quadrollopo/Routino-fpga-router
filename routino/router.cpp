@@ -1,6 +1,8 @@
 #include "router.h"
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <thread>
 #include <bits/ranges_algo.h>
 
 /**
@@ -45,6 +47,177 @@ vector<tilepath_t> Router::reconstructThePath(shared_ptr<AStarNode>&& bestEndTil
     return path;
 }
 
+vector<tilepath_t> Router::findPath(const int targetX, const int targetY, const Net& net)
+{
+    shared_ptr<AStarNode> bestEndTile;
+    wire_graph_idx sinkWire = 0;
+    float costBestPath = 0;
+    id_run++;
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<int> inFlight{0};  // threads currently processing a node
+    bool done = false;
+    // const int NUM_THREADS = std::thread::hardware_concurrency();
+    constexpr int NUM_THREADS = 1;
+
+    std::array<std::mutex, 16> wr_mutex;
+    vector<uint32_t> wr_key_busy(NUM_THREADS, 0);
+
+    std::vector<std::thread> threads;
+
+
+    auto worker = [&]() {
+        vector<pair<float, uint>> foundPath;
+        deque<pair<float, int>> q;
+        while (true) {
+            // ── 1. Pop a node from the queue ──────────────────────────────
+            AStarNode currentTileNode;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [&]() {
+                    return !priorityQueue.empty() || done;
+                });
+
+                if (done) return;
+                if (priorityQueue.empty()) continue;
+
+                currentTileNode = priorityQueue.top();
+                priorityQueue.pop();
+                inFlight++;
+            }
+
+            // ── 2. Early exit if this node can't beat the best path ───────
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                if (bestEndTile != nullptr &&
+                    costBestPath <= currentTileNode.cost + currentTileNode.heuristic)
+                {
+                    inFlight--;
+                    cv.notify_all();
+                    // Signal done if nothing else is running
+                    if (inFlight == 0 && priorityQueue.empty()) {
+                        done = true;
+                        cv.notify_all();
+                    }
+                    return;
+                }
+            }
+
+            // ── 3. Fetch tile graph data (read-only, no lock needed) ──────
+            uint32_t current_key = tileToKey(currentTileNode.x, currentTileNode.y, currentTileNode.type);
+
+            if (pipGraph[currentTileNode.type] == nullptr) {
+                std::unique_lock lock(mtx);
+                inFlight--;
+                if (inFlight == 0 && priorityQueue.empty()) { done = true; cv.notify_all(); }
+                continue;
+            }
+
+            // ── 4. Get destinations and wireResources (needs lock) ────────
+            auto& currentTileGraph = pipGraph[currentTileNode.type];
+
+
+            std::unique_lock lock(mtx);
+            const auto& it = tileGraph.find(current_key);
+            if (it == tileGraph.end()) {
+                inFlight--;
+                if (inFlight == 0 && priorityQueue.empty()) { done = true; cv.notify_all(); }
+                continue;
+            }
+            const auto & destinations = *it->second;
+            auto& wrIterPtr = wireResources.try_emplace(
+                current_key, currentTileGraph->wireResourcesDefault
+            ).first->second;
+            lock.unlock();
+
+            int idx;
+            for (idx = 0; idx < wr_key_busy.size(); ++idx) {
+                if (wr_key_busy[idx] == 0) {
+                    wr_key_busy[idx] = current_key;
+                    break;
+                }
+                if (wr_key_busy[idx] == current_key) {
+                    break;
+                }
+            }
+            std::unique_lock keyLock(wr_mutex[idx]);
+            // ── 5. Call findOutputs WITHOUT the lock (expensive work) ─────
+            auto& availablePaths = currentTileGraph->findOutputs_parallel(
+                currentTileNode.wire_in, wrIterPtr, currentTileNode.cost, id_run, foundPath, q
+            );
+            keyLock.unlock();
+
+            if (availablePaths.empty()) {
+                std::unique_lock lock(mtx);
+                inFlight--;
+                if (inFlight == 0 && priorityQueue.empty()) { done = true; cv.notify_all(); }
+                cv.notify_all();
+                continue;
+            }
+
+            // ── 6. Process results and push neighbors (needs lock) ────────
+            const auto current_pointer = make_shared<AStarNode>(currentTileNode);
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                for (const auto& [pathCost, outputWireIDx] : availablePaths) {
+                    string_idx outputWire = currentTileGraph->convertIdxToWire(outputWireIDx);
+
+                    if (wrIterPtr[outputWireIDx].presentCost == 0) {  // sink check
+                        if (pathCost < costBestPath || bestEndTile == nullptr) {
+                            costBestPath = pathCost;
+                            bestEndTile = current_pointer;
+                            sinkWire = outputWireIDx;
+                        }
+                        continue;
+                    }
+
+                    const auto& destIt = destinations.find(outputWire);
+                    if (destIt == destinations.end()) continue;
+
+                    for (const auto& dest : destIt->second) {
+                        constexpr int heuristicFactor = 4;
+                        int x_tile = currentTileNode.x + dest.rel_x;
+                        int y_tile = currentTileNode.y + dest.rel_y;
+                        if (!net.isInsideBoundingBox(x_tile, y_tile)) continue;
+
+                        uint32_t new_input_wire = dest.input_wire;
+                        uint64_t dest_key = tileToKey(x_tile, y_tile, dest.type);
+                        const auto wireIDx = getKeyTileWire(dest_key, new_input_wire);
+
+                        if (bestEndTile != nullptr && pathCost >= costBestPath) continue;
+                        if (!parent.try_emplace(wireIDx, current_pointer, outputWireIDx).second) continue;
+
+                        float heur = (abs(targetX - x_tile) + abs(targetY - y_tile)) * heuristicFactor;
+                        priorityQueue.push({x_tile, y_tile, dest.type, pathCost, heur, new_input_wire});
+                        cv.notify_one();  // wake a waiting thread for the new node
+                    }
+                }
+
+                inFlight--;
+                if (inFlight == 0 && priorityQueue.empty()) {
+                    done = true;
+                    cv.notify_all();
+                }
+            }
+        }
+    };
+
+    // ── Seed the queue then launch threads ────────────────────────────────
+    // (priorityQueue should already have the start node pushed before calling findPath)
+    for (int i = 0; i < NUM_THREADS; i++)
+        threads.emplace_back(worker);
+
+    cv.notify_all();  // wake all threads to start
+
+    for (auto& t : threads)
+        t.join();
+
+    if (bestEndTile == nullptr)
+        return {};
+    return reconstructThePath(std::move(bestEndTile), sinkWire);
+}
+
 
 /**
  * Find the lowest cost path for the current source sink pair
@@ -53,101 +226,136 @@ vector<tilepath_t> Router::reconstructThePath(shared_ptr<AStarNode>&& bestEndTil
  * @param net The net that need routing
  * @return The lowest cost path for the selected sink
  */
-vector<tilepath_t> Router::findPath(const int targetX, const int targetY, const Net& net)
+vector<tilepath_t> Router::findPath_old(const int targetX, const int targetY, const Net& net)
 {
     shared_ptr<AStarNode> bestEndTile;
     wire_graph_idx sinkWire = 0;
     float costBestPath = 0;
     id_run++;
+    const int NUM_THREADS = std::thread::hardware_concurrency();
+    std::vector<std::thread> threads;
+    std::condition_variable cv;
 
-    while (!priorityQueue.empty()) {
-        AStarNode const currentTileNode = priorityQueue.top();
-        priorityQueue.pop();
+    std::mutex mtx;
+    std::atomic<int> inFlight{0};  // threads currently processing a node
+    bool done = false;
 
-        if(bestEndTile != nullptr && costBestPath <= currentTileNode.cost + currentTileNode.heuristic) {
-            //All the tiles from here are worse than the best Tile found, reconstruct path
-            return reconstructThePath(std::move(bestEndTile), sinkWire);
-        }
-        // Get the graphs for the current tile
-        uint32_t current_key = tileToKey(currentTileNode.x, currentTileNode.y, currentTileNode.type);
-        if(pipGraph[currentTileNode.type] == nullptr)
-            continue;
+    auto worker = [&]() {
+        while (true) {
+            // ── 1. Pop a node from the queue ──────────────────────────────
+            AStarNode currentTileNode;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [&]() {
+                    return !priorityQueue.empty() || done;
+                });
 
-        const auto & it = tileGraph.find(current_key);
-        if (it == tileGraph.end()) {
-            continue;
-        }
-        const auto & destinations = *it->second;
+                if (done) return;
+                if (priorityQueue.empty()) continue;
 
-        auto &currentTileGraph = pipGraph[currentTileNode.type];
-        // Get the wire resource array for this tile, to get the cost (and update them) of the resources
-        auto &wrIter = wireResources.try_emplace(current_key, currentTileGraph->wireResourcesDefault).first->second;
-        // Ok, what could be reached from this wire in this tile, and what is the cost to reach each of them?
-        /*if (bestEndTile == nullptr)
-            currentTileGraph->findOutputs(currentTileNode.wire_in, wrIter, currentTileNode.cost, idRun);
-        else
-            currentTileGraph->findOutputs(currentTileNode.wire_in, wrIter, currentTileNode.cost, idRun, costBestPath);
-        auto &availablePaths = currentTileGraph->foundPath;*/
-        auto &availablePaths = currentTileGraph->findOutputs(currentTileNode.wire_in, wrIter, currentTileNode.cost, id_run);
-        if(availablePaths.empty())
-            continue;
+                currentTileNode = priorityQueue.top();
+                priorityQueue.pop();
+                inFlight++;
+            }
 
-        // Let's check now for each path found for the current wire if we reach the sink, and if not what other tiles could be reached
-        const auto current_pointer = make_shared<AStarNode>(currentTileNode);
-        for (const auto &[pathCost, outputWireIDx]: availablePaths) {
-            string_idx outputWire = currentTileGraph->convertIdxToWire(outputWireIDx);
-            // Check if sink is found and is better at the current solution
-            if(wrIter[outputWireIDx].presentCost == 0){
-                // Is it a better path than the previous found?
-                if(pathCost < costBestPath || bestEndTile == nullptr) {
-                    costBestPath = pathCost;
-                    bestEndTile = current_pointer;
-                    sinkWire = outputWireIDx;
+            // ── 2. Early exit if this node can't beat the best path ───────
+            {
+                std::unique_lock lock(mtx);
+                if (bestEndTile != nullptr &&
+                    costBestPath <= currentTileNode.cost + currentTileNode.heuristic)
+                {
+                    inFlight--;
+                    cv.notify_all();
+                    // Signal done if nothing else is running
+                    if (inFlight == 0 && priorityQueue.empty()) {
+                        done = true;
+                        cv.notify_all();
+                    }
+                    return;
                 }
+            }
+
+            // Get the graphs for the current tile
+            uint32_t current_key = tileToKey(currentTileNode.x, currentTileNode.y, currentTileNode.type);
+            if(pipGraph[currentTileNode.type] == nullptr)
+                continue;
+
+            const auto & it = tileGraph.find(current_key);
+            if (it == tileGraph.end()) {
                 continue;
             }
+            const auto & destinations = *it->second;
 
-            const auto &it = destinations.find(outputWire);
-            if(it == destinations.end()) {
-                // This wire lead to nowhere, and is not a sink
-                // wrIter[outputWireIDx].presentCost = -1;
+            auto &currentTileGraph = pipGraph[currentTileNode.type];
+            // Get the wire resource array for this tile, to get the cost (and update them) of the resources
+            auto &wrIter = wireResources.try_emplace(current_key, currentTileGraph->wireResourcesDefault).first->second;
+            // Ok, what could be reached from this wire in this tile, and what is the cost to reach each of them?
+            /*if (bestEndTile == nullptr)
+                currentTileGraph->findOutputs(currentTileNode.wire_in, wrIter, currentTileNode.cost, idRun);
+            else
+                currentTileGraph->findOutputs(currentTileNode.wire_in, wrIter, currentTileNode.cost, idRun, costBestPath);
+            auto &availablePaths = currentTileGraph->foundPath;*/
+            auto &availablePaths = currentTileGraph->findOutputs(currentTileNode.wire_in, wrIter, currentTileNode.cost, id_run);
+            if(availablePaths.empty())
                 continue;
-            }
 
-            for (const auto &dest: it->second) {
-                constexpr int heuristicFactor = 4;
-                int x_tile = currentTileNode.x + dest.rel_x;
-                int y_tile = currentTileNode.y + dest.rel_y;
-                uint32_t type = dest.type;
-                if(!net.isInsideBoundingBox(x_tile, y_tile))
-                    continue;
-
-                uint32_t new_input_wire = dest.input_wire;
-                uint64_t dest_key = tileToKey(x_tile,y_tile, type);
-                const auto wireIDx = getKeyTileWire(dest_key, new_input_wire);
-                /*auto &tileCost = tileCosts[wireIDx];
-                if (tileCost == 0) {
-                    parent.try_emplace(wireIDx, current_pointer, outputWireIDx);
-                }
-                else if (tileCost <= cost) {
-                    continue;
-                }*/
-
-                // tileCost = cost;
-                if(bestEndTile != nullptr && pathCost >= costBestPath)
-                    continue;
-                if (!parent.try_emplace(wireIDx, current_pointer, outputWireIDx).second) {
+            // Let's check now for each path found for the current wire if we reach the sink, and if not what other tiles could be reached
+            const auto current_pointer = make_shared<AStarNode>(currentTileNode);
+            for (const auto &[pathCost, outputWireIDx]: availablePaths) {
+                string_idx outputWire = currentTileGraph->convertIdxToWire(outputWireIDx);
+                // Check if sink is found and is better at the current solution
+                if(wrIter[outputWireIDx].presentCost == 0){
+                    // Is it a better path than the previous found?
+                    if(pathCost < costBestPath || bestEndTile == nullptr) {
+                        costBestPath = pathCost;
+                        bestEndTile = current_pointer;
+                        sinkWire = outputWireIDx;
+                    }
                     continue;
                 }
-                //The heuristic is multiplied by a constant to ensure a deep search priority
-                float heur = (abs(targetX - x_tile) + abs(targetY - y_tile)) * heuristicFactor;
-                AStarNode neighbor = {x_tile, y_tile, type, pathCost,
-                                      heur, new_input_wire};
 
-                priorityQueue.push(neighbor);
+                const auto &it = destinations.find(outputWire);
+                if(it == destinations.end()) {
+                    // This wire lead to nowhere, and is not a sink
+                    // wrIter[outputWireIDx].presentCost = -1;
+                    continue;
+                }
+
+                for (const auto &dest: it->second) {
+                    constexpr int heuristicFactor = 4;
+                    int x_tile = currentTileNode.x + dest.rel_x;
+                    int y_tile = currentTileNode.y + dest.rel_y;
+                    uint32_t type = dest.type;
+                    if(!net.isInsideBoundingBox(x_tile, y_tile))
+                        continue;
+
+                    uint32_t new_input_wire = dest.input_wire;
+                    uint64_t dest_key = tileToKey(x_tile,y_tile, type);
+                    const auto wireIDx = getKeyTileWire(dest_key, new_input_wire);
+                    /*auto &tileCost = tileCosts[wireIDx];
+                    if (tileCost == 0) {
+                        parent.try_emplace(wireIDx, current_pointer, outputWireIDx);
+                    }
+                    else if (tileCost <= cost) {
+                        continue;
+                    }*/
+
+                    // tileCost = cost;
+                    if(bestEndTile != nullptr && pathCost >= costBestPath)
+                        continue;
+                    if (!parent.try_emplace(wireIDx, current_pointer, outputWireIDx).second) {
+                        continue;
+                    }
+                    //The heuristic is multiplied by a constant to ensure a deep search priority
+                    float heur = (abs(targetX - x_tile) + abs(targetY - y_tile)) * heuristicFactor;
+                    AStarNode neighbor = {x_tile, y_tile, type, pathCost,
+                                          heur, new_input_wire};
+
+                    priorityQueue.push(neighbor);
+                }
             }
         }
-    }
+    };
 
     if(bestEndTile == nullptr) {
         // If the loop completes without finding a path, return an empty path

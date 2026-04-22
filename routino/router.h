@@ -26,6 +26,7 @@ class Router
 
     void routeIteration(vector<Net> &netsToRoute);
     vector<tilepath_t> findPath(int targetX, int targetY, const Net& net);
+    vector<tilepath_t> findPath_old(int targetX, int targetY, const Net& net);
     vector<tilepath_t> reconstructThePath(shared_ptr<AStarNode>&& bestEndTile, uint wire) const;
     routing_branch* buildBranches(routing_branch& starting_branch, const vector<tilepath_t>& path) const;
 public:

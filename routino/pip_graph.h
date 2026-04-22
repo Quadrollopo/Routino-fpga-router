@@ -117,6 +117,68 @@ public:
         return foundPath;
     }
 
+    vector<pair<float, wire_graph_idx >>& findOutputs_parallel(
+        const string_idx wire,
+        vector<wire_resource> &wireResources,
+        float costSoFar,
+        const uint id,
+        vector<pair<float, uint>>& foundPath,
+        deque<pair<float, int>>& q)  {
+        foundPath.clear();
+        q.clear();
+        wire_graph_idx idx = wire2Idx.at(wire);
+
+        wireResources[idx].parent = -2;
+        wireResources[idx].costParent = 0;
+        wireResources[idx].exploredId = id;
+
+        q.emplace_back(costSoFar, idx);
+        // Simple queue, to explore each wire of the graph that can be reached
+        while (!q.empty()){
+            const auto &_top = q.front();
+            idx = _top.second;
+            float cost = _top.first;
+            q.pop_front();
+            for (const auto &w: adj[idx]){
+                auto &wireResource = wireResources[w];
+                // exploredId is -1 when is already used by the same net, so the resource can be used
+                // (and is efficient to do so!), but you cant fork, so only if you are coming from the same resource
+                if (wireResource.exploredId == -1) {
+                    if(wireResource.parent != idx) continue;
+                    // The default cost to use an already used resource is 0
+                    if (wireResource.costParent == 0)
+                        q.emplace_back(cost, w);
+                    else {
+                        // this happens only if wireResource.costParent > cost happened in a previous wire and so update
+                        // all the wire with the correct costs
+                        wireResource.costParent = cost;
+                        q.emplace_back(cost + wireResource.getCost(), w);
+                    }
+                }
+                // If forbidden
+                else if(wireResource.presentCost < 0)
+                    continue;
+                // If valid and not yet explored
+                else if (wireResource.exploredId != id) {
+                    wireResource.exploredId = id;
+                    wireResource.parent = idx;
+                    wireResource.costParent = cost;
+                    q.emplace_back(cost + wireResource.getCost(), w);
+                }
+                // If already explored but the current path cost less than the explored one
+                else if(wireResource.costParent > cost){
+                    wireResource.parent = idx;
+                    wireResource.costParent = cost;
+                    q.emplace_back(wireResource.getCost() + cost, w);
+                }
+            }
+            if(isOutput[idx]) {
+                foundPath.emplace_back(cost, idx);
+            }
+        }
+        return foundPath;
+    }
+
         vector<pair<float, wire_graph_idx >>& findOutputs(
         const string_idx wire,
         vector<wire_resource> &wireResources,
